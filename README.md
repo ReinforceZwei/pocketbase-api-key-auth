@@ -229,6 +229,8 @@ The middleware runs after PocketBase's JWT auth. If a valid JWT token is already
 
 The same key cannot be used against the `apiKeys` collection. A request authenticated only by an API key is rejected with `403` for list, view, create, update and delete, so a leaked key cannot mint a replacement or revoke the owner's other keys.
 
+A valid API key is also rejected with `403` on `auth-refresh`, `auth-with-*`, `request-email-change` and `impersonate`. Those endpoints mint a JWT or change the account, and a JWT can manage keys. An invalid or absent key is ignored, so password login still works if a stale key header is sent. A request that already carries a valid JWT is unchanged.
+
 ---
 
 ## Key Format & Security
@@ -310,7 +312,7 @@ go mod download
 go test -v -count=1 ./...
 ```
 
-42 test functions cover: key generation, prefix validation, config validation (including
+46 test functions cover: key generation, prefix validation, config validation (including
 minimum key length), collection schema, `ensureCollection` bootstrap/no-op/migration of a legacy
 schema, middleware authentication (valid key, disabled key, wrong prefix, nonexistent key, JWT skip,
 guest pass-through), creating keys through the built-in API (success, one-time raw key, hidden
@@ -320,7 +322,9 @@ expiry, immutable fields, `key_hash` spoof attempts, empty name, ownership and a
 (owner, other user, guest), the batch API, an end-to-end create → authenticate → revoke flow, and
 rejection of key management (list, view, create, update, delete, and batch create) when the caller
 authenticated with an API key. A JWT sent alongside an API key can still manage keys, and an API
-key can still read other collections.
+key can still read other collections. A valid API key is rejected on `auth-refresh`,
+`auth-with-*`, `request-email-change` and `impersonate`; a JWT can still refresh, and a
+stale key header does not block password login.
 
 ### Project structure
 
