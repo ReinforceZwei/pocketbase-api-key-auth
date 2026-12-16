@@ -1805,3 +1805,189 @@ func TestEndToEnd_CreateThenAuthenticate(t *testing.T) {
 		t.Errorf("expected a disabled key to stop authenticating, got %s", revokedRec.Body.String())
 	}
 }
+
+func TestBlockedAPIKeyAuthPath(t *testing.T) {
+	t.Parallel()
+
+	blocked := []string{
+		"/api/collections/users/auth-refresh",
+		"/api/collections/users/auth-refresh/",
+		"/api/collections/_pb_users_auth_/auth-refresh",
+		"/api/collections/users/auth-with-password",
+		"/api/collections/users/auth-with-oauth2",
+		"/api/collections/users/auth-with-otp",
+		"/api/collections/users/auth-with-future",
+		"/api/collections/users/request-email-change",
+		"/api/collections/users/impersonate",
+		"/api/collections/users/impersonate/" + testUserId,
+	}
+	for _, path := range blocked {
+		if !blockedAPIKeyAuthPath(path) {
+			t.Errorf("expected %s to be blocked", path)
+		}
+	}
+
+	allowed := []string{
+		"/api/collections/users/records",
+		"/api/collections/users/auth-methods",
+		"/api/collections/users/request-password-reset",
+		"/api/collections/users/confirm-email-change",
+		"/api/collections/users/request-otp",
+		"/api/oauth2-redirect",
+		"/api/batch",
+		"/api/collections/users",
+	}
+	for _, path := range allowed {
+		if blockedAPIKeyAuthPath(path) {
+			t.Errorf("expected %s to be allowed", path)
+		}
+	}
+}
+
+func TestAPIKeyCannotCallAuthEndpoints(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenarios []tests.ApiScenario
+	scenarios = []tests.ApiScenario{
+		{
+			Name:   "api key cannot auth-refresh",
+			Method: http.MethodPost,
+			URL:    "/api/collections/users/auth-refresh",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[0].Headers)
+			},
+			ExpectedStatus:     403,
+			ExpectedContent:    []string{`"status":403`, apiKeyAuthEndpointForbidden},
+			NotExpectedContent: []string{`"token"`},
+		},
+		{
+			Name:   "api key cannot auth-refresh by collection id",
+			Method: http.MethodPost,
+			URL:    "/api/collections/_pb_users_auth_/auth-refresh",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[1].Headers)
+			},
+			ExpectedStatus:     403,
+			ExpectedContent:    []string{`"status":403`, apiKeyAuthEndpointForbidden},
+			NotExpectedContent: []string{`"token"`},
+		},
+		{
+			Name:   "api key cannot auth-with-password",
+			Method: http.MethodPost,
+			URL:    "/api/collections/users/auth-with-password",
+			Body:   strings.NewReader(`{"identity":"test@example.com","password":"1234567890"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[2].Headers)
+			},
+			ExpectedStatus:     403,
+			ExpectedContent:    []string{`"status":403`, apiKeyAuthEndpointForbidden},
+			NotExpectedContent: []string{`"token"`},
+		},
+		{
+			Name:   "api key cannot auth-with-oauth2",
+			Method: http.MethodPost,
+			URL:    "/api/collections/users/auth-with-oauth2",
+			Body:   strings.NewReader(`{}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[3].Headers)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{`"status":403`, apiKeyAuthEndpointForbidden},
+		},
+		{
+			Name:   "api key cannot auth-with-otp",
+			Method: http.MethodPost,
+			URL:    "/api/collections/users/auth-with-otp",
+			Body:   strings.NewReader(`{}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[4].Headers)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{`"status":403`, apiKeyAuthEndpointForbidden},
+		},
+		{
+			Name:   "api key cannot request an email change",
+			Method: http.MethodPost,
+			URL:    "/api/collections/users/request-email-change",
+			Body:   strings.NewReader(`{"newEmail":"other@example.com"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[5].Headers)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{`"status":403`, apiKeyAuthEndpointForbidden},
+		},
+		{
+			Name:   "api key cannot impersonate",
+			Method: http.MethodPost,
+			URL:    "/api/collections/users/impersonate/" + testUserId,
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[6].Headers)
+			},
+			ExpectedStatus:     403,
+			ExpectedContent:    []string{`"status":403`, apiKeyAuthEndpointForbidden},
+			NotExpectedContent: []string{`"token"`},
+		},
+	}
+
+	for i := range scenarios {
+		scenarios[i].Test(t)
+	}
+}
+
+func TestJWTCanStillRefreshWhenMiddlewareIsInstalled(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenario tests.ApiScenario
+	scenario = tests.ApiScenario{
+		Name:   "JWT auth-refresh still works, including when an API key header is also sent",
+		Method: http.MethodPost,
+		URL:    "/api/collections/users/auth-refresh",
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			rawKey, _ := bindAPIKeyAuth(tb, app, e, cfg, &scenario.Headers)
+			scenario.Headers["Authorization"] = testUserToken
+			if scenario.Headers[cfg.HeaderName] != rawKey {
+				tb.Fatal("expected the API key header to still be set")
+			}
+		},
+		ExpectedStatus:     200,
+		ExpectedContent:    []string{`"token":"`},
+		NotExpectedContent: []string{apiKeyAuthEndpointForbidden},
+	}
+
+	scenario.Test(t)
+}
+
+func TestStaleAPIKeyDoesNotBlockPasswordLogin(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	scenarios := []tests.ApiScenario{
+		{
+			Name:   "invalid api key header does not block auth-with-password",
+			Method: http.MethodPost,
+			URL:    "/api/collections/users/auth-with-password",
+			Body:   strings.NewReader(`{"identity":"test@example.com","password":"invalid"}`),
+			Headers: map[string]string{
+				"X-API-Key": "pbk_notarealkey",
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				e.Router.BindFunc(apiKeyAuthMiddleware(app, cfg))
+			},
+			ExpectedStatus: 400,
+			ExpectedContent: []string{
+				`"status":400`,
+			},
+			NotExpectedContent: []string{apiKeyAuthEndpointForbidden},
+		},
+	}
+
+	for _, s := range scenarios {
+		s.Test(t)
+	}
+}
