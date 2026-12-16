@@ -97,8 +97,14 @@ Beyond the usual collection endpoints, the plugin adds:
 | Delete a key | `DELETE /api/collections/apiKeys/records/:id` |
 | Revoke (soft) | `PATCH` with `{"disabled": true}` |
 
-All of them require a valid PocketBase auth token (JWT) and are additionally restricted by the
+All of them require a PocketBase auth token (JWT) and are additionally restricted by the
 collection's API rules, so a user can only ever see and touch their own keys.
+
+An API key authenticates as its owner for every other collection, but it cannot manage
+keys. List, view, create, update and delete of this collection — including the same calls
+made through the batch API — are rejected with `403` when the request was authenticated
+by an API key. A request that carries both a valid JWT and an API key is treated as the
+JWT, so key management from a logged-in client still works.
 
 ### Field reference
 
@@ -160,6 +166,7 @@ the database, and no later read of the record will include it.
 | missing / blank `name` | `400` with a `name` field validation error |
 | missing or foreign `user` | `400` (create rule) |
 | no auth token | `400` (create rule) |
+| authenticated with an API key | `403 API keys cannot manage API keys. Authenticate with a JWT auth token.` |
 | `expires_at` not parseable | `400 invalid expires_at format, use ISO 8601` |
 | duplicate `name` for the same user | `400` (unique index) |
 | more than `MaxKeysPerUser` active keys | `400 Maximum of N active API keys reached` |
@@ -177,14 +184,15 @@ the database, and no later read of the record will include it.
 ```
 
 **Response `200`**: the updated record. Immutable fields are rejected with
-`400 field "user" is immutable and cannot be changed`, and another user's key is not reachable at
-all (`404`).
+`400 field "user" is immutable and cannot be changed`, another user's key is not reachable at
+all (`404`), and an API-key-authenticated request is rejected with `403`.
 
 ### Deleting a key
 
 **Request** — `DELETE /api/collections/apiKeys/records/:id`
 
-**Response `204`** with an empty body. Only the owner can delete their own key.
+**Response `204`** with an empty body. Only the owner can delete their own key, and only
+with a JWT — an API key is rejected with `403`.
 
 ### Using the JS SDK
 
@@ -218,6 +226,8 @@ X-API-Key: pbk_aB...J0sA
 ```
 
 The middleware runs after PocketBase's JWT auth. If a valid JWT token is already present, the API key is ignored. If the key is invalid, expired, or disabled, the request continues unauthenticated — downstream `RequireAuth` middleware decides the 401 response.
+
+The same key cannot be used against the `apiKeys` collection. A request authenticated only by an API key is rejected with `403` for list, view, create, update and delete, so a leaked key cannot mint a replacement or revoke the owner's other keys.
 
 ---
 
@@ -300,14 +310,17 @@ go mod download
 go test -v -count=1 ./...
 ```
 
-38 test functions (87 cases) cover: key generation, prefix validation, config validation (including
+42 test functions cover: key generation, prefix validation, config validation (including
 minimum key length), collection schema, `ensureCollection` bootstrap/no-op/migration of a legacy
 schema, middleware authentication (valid key, disabled key, wrong prefix, nonexistent key, JWT skip,
 guest pass-through), creating keys through the built-in API (success, one-time raw key, hidden
 `key_hash`, server-owned fields, name/owner validation, guest rejection, duplicate names, expiry
 formats, `MaxKeysPerUser`, superuser creation on behalf of a user), updating keys (rename, disable,
 expiry, immutable fields, `key_hash` spoof attempts, empty name, ownership and auth), deleting keys
-(owner, other user, guest), the batch API, and an end-to-end create → authenticate → revoke flow.
+(owner, other user, guest), the batch API, an end-to-end create → authenticate → revoke flow, and
+rejection of key management (list, view, create, update, delete, and batch create) when the caller
+authenticated with an API key. A JWT sent alongside an API key can still manage keys, and an API
+key can still read other collections.
 
 ### Project structure
 
@@ -316,7 +329,7 @@ expiry, immutable fields, `key_hash` spoof attempts, empty name, ownership and a
 ├── collection.go            # desiredCollection(), ensureCollection()
 ├── keygen.go                # generateAPIKey(), validateKeyPrefix(), MinKeyLength
 ├── middleware.go             # apiKeyAuthMiddleware()
-├── hooks.go                  # OnRecordCreateRequest / OnRecordUpdateRequest hooks
+├── hooks.go                  # request hooks: key generation, immutability, API-key management block
 ├── apikeyauth_test.go       # Unit + integration tests
 ├── api-key-plugin-design.md # Full design document
 ├── README.md

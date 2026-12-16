@@ -1450,6 +1450,217 @@ func TestDeleteKey_AccessControl(t *testing.T) {
 }
 
 // =============================================================================
+// API key must not manage keys — list/view/create/update/delete, including batch
+// =============================================================================
+
+// bindAPIKeyAuth bootstraps the hooks, inserts one key for testUserId and
+// authenticates the scenario with that key. Headers are assigned on the
+// scenario because ApiScenario reads them after BeforeTestFunc returns.
+func bindAPIKeyAuth(tb testing.TB, app *tests.TestApp, e *core.ServeEvent, cfg Config, headers *map[string]string) (rawKey, recordId string) {
+	bootstrapHooks(app, tb, cfg)
+	rawKey, recordId = createTestKeyRecord(app, tb, cfg, testUserId, false, "")
+	e.Router.BindFunc(apiKeyAuthMiddleware(app, cfg))
+	*headers = map[string]string{cfg.HeaderName: rawKey}
+	return rawKey, recordId
+}
+
+func TestAPIKeyCannotManageKeys(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenarios []tests.ApiScenario
+	scenarios = []tests.ApiScenario{
+		{
+			Name:   "api key cannot create another key",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"minted","user":"` + testUserId + `"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[0].Headers)
+			},
+			ExpectedStatus: 403,
+			ExpectedContent: []string{
+				`"status":403`,
+				apiKeyManagementForbidden,
+			},
+			AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+				records, err := app.FindRecordsByFilter(cfg.CollectionName, "name = 'minted'", "", 0, 0)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				if len(records) != 0 {
+					tb.Fatalf("expected the minted key not to be saved, got %d", len(records))
+				}
+			},
+		},
+		{
+			Name:   "api key cannot list keys",
+			Method: http.MethodGet,
+			URL:    recordsURL,
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bindAPIKeyAuth(tb, app, e, cfg, &scenarios[1].Headers)
+			},
+			ExpectedStatus: 403,
+			ExpectedContent: []string{
+				`"status":403`,
+				apiKeyManagementForbidden,
+			},
+			NotExpectedContent: []string{`"key_prefix"`},
+		},
+		{
+			Name:   "api key cannot view a key",
+			Method: http.MethodGet,
+			URL:    "",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[2].Headers)
+				scenarios[2].URL = recordsURL + "/" + recordId
+			},
+			ExpectedStatus: 403,
+			ExpectedContent: []string{
+				`"status":403`,
+				apiKeyManagementForbidden,
+			},
+			NotExpectedContent: []string{`"key_prefix"`},
+		},
+		{
+			Name:   "api key cannot update a key",
+			Method: http.MethodPatch,
+			URL:    "",
+			Body:   strings.NewReader(`{"name":"extended","expires_at":"2027-06-01 00:00:00.000Z","disabled":false}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[3].Headers)
+				scenarios[3].URL = recordsURL + "/" + recordId
+			},
+			ExpectedStatus: 403,
+			ExpectedContent: []string{
+				`"status":403`,
+				apiKeyManagementForbidden,
+			},
+			AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+				records, err := app.FindRecordsByFilter(cfg.CollectionName, "name = 'extended'", "", 0, 0)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				if len(records) != 0 {
+					tb.Fatal("expected the key name to stay unchanged")
+				}
+			},
+		},
+		{
+			Name:   "api key cannot delete a key",
+			Method: http.MethodDelete,
+			URL:    "",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[4].Headers)
+				scenarios[4].URL = recordsURL + "/" + recordId
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{`"status":403`, apiKeyManagementForbidden},
+			AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+				records, err := app.FindAllRecords(cfg.CollectionName)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				if len(records) != 1 {
+					tb.Fatalf("expected the key to still exist, got %d records", len(records))
+				}
+			},
+		},
+	}
+
+	for i := range scenarios {
+		scenarios[i].Test(t)
+	}
+}
+
+func TestAPIKeyWithJWTCanStillManageKeys(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenario tests.ApiScenario
+	scenario = tests.ApiScenario{
+		Name:   "JWT wins when both credentials are sent, so key management stays allowed",
+		Method: http.MethodPost,
+		URL:    recordsURL,
+		Body:   strings.NewReader(`{"name":"from-jwt","user":"` + testUserId + `"}`),
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			rawKey, _ := bindAPIKeyAuth(tb, app, e, cfg, &scenario.Headers)
+			scenario.Headers["Authorization"] = testUserToken
+			if scenario.Headers[cfg.HeaderName] != rawKey {
+				tb.Fatal("expected the API key header to still be set")
+			}
+		},
+		ExpectedStatus:  200,
+		ExpectedContent: []string{`"name":"from-jwt"`, `"key":"` + cfg.KeyPrefix},
+	}
+
+	scenario.Test(t)
+}
+
+func TestAPIKeyCannotManageKeysViaBatch(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenario tests.ApiScenario
+	scenario = tests.ApiScenario{
+		Name:   "a batched create authenticated by an API key is rejected",
+		Method: http.MethodPost,
+		URL:    "/api/batch",
+		Body: strings.NewReader(`{"requests":[{"method":"POST",` +
+			`"url":"/api/collections/apiKeys/records",` +
+			`"body":{"name":"batched-mint","user":"` + testUserId + `"}}]}`),
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			bindAPIKeyAuth(tb, app, e, cfg, &scenario.Headers)
+
+			settings := app.Settings()
+			settings.Batch.Enabled = true
+			if err := app.Save(settings); err != nil {
+				tb.Fatal(err)
+			}
+		},
+		ExpectedStatus: 400,
+		ExpectedContent: []string{
+			"batch_request_failed",
+			apiKeyManagementForbidden,
+		},
+		AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+			records, err := app.FindRecordsByFilter(cfg.CollectionName, "name = 'batched-mint'", "", 0, 0)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			if len(records) != 0 {
+				tb.Fatal("expected the batched key not to be saved")
+			}
+		},
+	}
+
+	scenario.Test(t)
+}
+
+func TestAPIKeyCanStillReadOtherCollections(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenario tests.ApiScenario
+	scenario = tests.ApiScenario{
+		Name:   "api key can still read its own user record",
+		Method: http.MethodGet,
+		URL:    "/api/collections/users/records/" + testUserId,
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			bindAPIKeyAuth(tb, app, e, cfg, &scenario.Headers)
+		},
+		ExpectedStatus:  200,
+		ExpectedContent: []string{`"id":"` + testUserId + `"`},
+	}
+
+	scenario.Test(t)
+}
+
+// =============================================================================
 // Batch API — POST /api/batch
 // =============================================================================
 

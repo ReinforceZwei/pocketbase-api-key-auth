@@ -10,6 +10,25 @@ import (
 	"github.com/spf13/cast"
 )
 
+// apiKeyManagementForbidden is returned when an API-key-authenticated request
+// tries to list, view, create, update or delete keys. Key lifecycle requires a
+// JWT: these keys are full user impersonation, so a leaked key must not be
+// able to mint, extend or remove other keys.
+const apiKeyManagementForbidden = "API keys cannot manage API keys. Authenticate with a JWT auth token."
+
+// rejectAPIKeyManagement refuses key-lifecycle requests authenticated by an API key.
+// A nil error means the request may continue.
+func rejectAPIKeyManagement(e *core.RequestEvent) error {
+	if e == nil {
+		return nil
+	}
+	id, _ := e.Get(requestStoreKeyAPIKeyAuth).(string)
+	if id == "" {
+		return nil
+	}
+	return e.ForbiddenError(apiKeyManagementForbidden, nil)
+}
+
 // immutableFields lists the fields a client may never modify after creation.
 //
 // "key" is not a real column: it is the one-time plaintext value attached to the
@@ -42,10 +61,36 @@ func registerRequestHooks(app core.App, cfg Config) {
 	// as well keeps the hooks working if the collection is renamed.
 	tags := []string{cfg.CollectionName, cfg.CollectionID}
 
+	// An API key must not manage keys. Checked on every record hook for this
+	// collection, including list/view/delete which otherwise have no extra logic.
+	// Batch subrequests inherit the store flag, so they cannot bypass this.
+	app.OnRecordsListRequest(tags...).BindFunc(func(e *core.RecordsListRequestEvent) error {
+		if err := rejectAPIKeyManagement(e.RequestEvent); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+	app.OnRecordViewRequest(tags...).BindFunc(func(e *core.RecordRequestEvent) error {
+		if err := rejectAPIKeyManagement(e.RequestEvent); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+	app.OnRecordDeleteRequest(tags...).BindFunc(func(e *core.RecordRequestEvent) error {
+		if err := rejectAPIKeyManagement(e.RequestEvent); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+
 	// ---------------------------------------------------------------------
 	// Create — replaces POST /api/api-key
 	// ---------------------------------------------------------------------
 	app.OnRecordCreateRequest(tags...).BindFunc(func(e *core.RecordRequestEvent) error {
+		if err := rejectAPIKeyManagement(e.RequestEvent); err != nil {
+			return err
+		}
+
 		body, err := requestBody(e)
 		if err != nil {
 			return e.BadRequestError("invalid request body", err)
@@ -106,6 +151,10 @@ func registerRequestHooks(app core.App, cfg Config) {
 	// Update — replaces PATCH /api/api-key/:id
 	// ---------------------------------------------------------------------
 	app.OnRecordUpdateRequest(tags...).BindFunc(func(e *core.RecordRequestEvent) error {
+		if err := rejectAPIKeyManagement(e.RequestEvent); err != nil {
+			return err
+		}
+
 		body, err := requestBody(e)
 		if err != nil {
 			return e.BadRequestError("invalid request body", err)
@@ -138,8 +187,6 @@ func registerRequestHooks(app core.App, cfg Config) {
 		return e.Next()
 	})
 
-	// Delete needs no hook: the collection's DeleteRule
-	// ("user = @request.auth.id") already restricts deletion to the key owner.
 }
 
 // requestBody re-reads the raw submitted request body.

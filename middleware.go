@@ -9,6 +9,14 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 )
 
+// requestStoreKeyAPIKeyAuth marks a request authenticated by an API key.
+// Key-management hooks refuse the request when this is set.
+//
+// A store flag is used instead of @request.context: the batch API overwrites
+// RequestEventKeyInfoContext on each subrequest, but copies the rest of the
+// store via SetAll, so the flag still reaches the record hooks.
+const requestStoreKeyAPIKeyAuth = "apikeyauth"
+
 // apiKeyAuthMiddleware is the global middleware that checks for an API key
 // on every request and authenticates the user if a valid key is found.
 //
@@ -71,6 +79,7 @@ func apiKeyAuthMiddleware(app core.App, cfg Config) func(e *core.RequestEvent) e
 		}
 
 		e.Auth = userRecord
+		e.Set(requestStoreKeyAPIKeyAuth, keyRecord.Id)
 		return e.Next()
 	}
 }
