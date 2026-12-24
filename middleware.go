@@ -122,6 +122,22 @@ func apiKeyAuthMiddleware(app core.App, cfg Config) func(e *core.RequestEvent) e
 			return e.ForbiddenError(apiKeyAuthEndpointForbidden, nil)
 		}
 
+		grant, err := grantFromRecord(keyRecord)
+		if err != nil {
+			app.Logger().Debug("api key permissions are invalid; denying collection access",
+				"error", err, "keyId", keyRecord.Id)
+			grant = denyGrant()
+		}
+		if collectionName, verb, ok := requestAccess(e.Request.Method, e.Request.URL.Path); ok {
+			collection, findErr := app.FindCachedCollectionByNameOrId(collectionName)
+			if findErr == nil && collection != nil {
+				if err := denyAPIKeyCollectionAction(e, cfg, grant, collection, verb); err != nil {
+					return err
+				}
+			}
+		}
+
+		e.Set(requestStoreKeyAPIKeyPermissions, grant)
 		e.Auth = userRecord
 		e.Set(requestStoreKeyAPIKeyAuth, keyRecord.Id)
 		return e.Next()

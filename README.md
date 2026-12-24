@@ -65,6 +65,11 @@ apikeyauth.Register(app,
     apikeyauth.WithCollectionName("app_keys"),   // collection name (default: "apiKeys")
     apikeyauth.WithCollectionID("pbc_mykeys"),   // stable collection ID (default: "pbc_apikeys_plugin")
     apikeyauth.WithMaxKeysPerUser(5),            // limit active keys per user, 0=unlimited (default: 0)
+    apikeyauth.WithDefaultAccess(               // ceiling for collections not named below
+        apikeyauth.AccessList,
+        apikeyauth.AccessView,
+    ),
+    apikeyauth.WithCollectionAccess("posts", apikeyauth.AccessList),
 )
 ```
 
@@ -76,6 +81,10 @@ apikeyauth.Register(app,
 | `WithCollectionName` | `"apiKeys"` | Name of the collection storing keys |
 | `WithCollectionID` | `"pbc_apikeys_plugin"` | Stable ID for the collection |
 | `WithMaxKeysPerUser` | `0` (unlimited) | Max active keys per user |
+| `WithDefaultAccess` | all five verbs | Ceiling for collections without `WithCollectionAccess`. No verbs denies them |
+| `WithCollectionAccess` | none | Replaces the default ceiling for one collection name. `"*"` is rejected |
+
+`WithDefaultAccess` and `WithCollectionAccess` accept only `list`, `view`, `create`, `update` and `delete`. There are no aliases. The plugin collection cannot be granted.
 
 ---
 
@@ -100,11 +109,31 @@ Beyond the usual collection endpoints, the plugin adds:
 All of them require a PocketBase auth token (JWT) and are additionally restricted by the
 collection's API rules, so a user can only ever see and touch their own keys.
 
-An API key authenticates as its owner for every other collection, but it cannot manage
-keys. List, view, create, update and delete of this collection — including the same calls
-made through the batch API — are rejected with `403` when the request was authenticated
-by an API key. A request that carries both a valid JWT and an API key is treated as the
-JWT, so key management from a logged-in client still works.
+An API key authenticates as its owner, then the permission check narrows what that identity may do. It never grants access the collection API rules deny. Managing `apiKeys` stays forbidden for an API key, and so do `auth-refresh`, `auth-with-*`, `request-email-change` and `impersonate`.
+
+### Permissions
+
+`permissions` is a JSON object. Each value is an array of `list`, `view`, `create`, `update` and `delete`. Aliases such as `read`, `write`, `all` and `get` are rejected with `400`. The stored value is not rewritten.
+
+| Stored value | Meaning |
+|---|---|
+| `null` or omitted | Inherit the global ceiling |
+| `{}` | Deny every collection |
+| `{"*": ["list", "view"]}` | Those verbs for every collection that is not named |
+| `{"posts": ["list"]}` | Only `posts`, and only `list`. Other collections are denied |
+| `{"*": ["view"], "posts": ["list"]}` | `posts` is list-only. The name replaces `*`, it is not added to it |
+
+A verb is allowed only when it is in both the key grant and the global ceiling. A key that asks for more than the ceiling is rejected at create or update with `400`; the plugin does not drop the extra verbs. If the ceiling is tightened later, a request for a verb that is no longer in the ceiling is `403`.
+
+`list` is `GET /records`. `view` is `GET /records/:id` and `GET /files/...`. `create` is `POST`. `update` is `PATCH` (`PUT` inside a batch is create or update after PocketBase chooses). `delete` is `DELETE`. Realtime `collection` and `collection/*` require `list`; `collection/recordId` requires `view`. `POST /api/batch` is checked per subrequest.
+
+Collection names are required. An id, an unknown name, or the `apiKeys` collection is `400`.
+
+```json
+{"*": ["list", "view"], "posts": ["list", "create"]}
+```
+
+A request outside the grant is `403`, for example `API key is not allowed to create collection posts.` JWT requests are not filtered by these rules.
 
 ### Field reference
 
@@ -114,6 +143,7 @@ JWT, so key management from a logged-in client still works.
 | `user` | **required** | immutable | must be your own id; the plugin also forces it to the caller |
 | `expires_at` | optional | mutable | ISO 8601 (`2027-01-01T00:00:00Z`) or PocketBase format (`2027-01-01 00:00:00.000Z`); send `""` to clear |
 | `disabled` | ignored (forced `false`) | mutable | soft revocation |
+| `permissions` | optional | mutable | per-key collection access; see below |
 | `key` | — | immutable | the raw key, returned once on create only |
 | `key_hash` | ignored | immutable | SHA-256 hex, hidden from all responses |
 | `key_prefix` | ignored | immutable | prefix of the key, kept for auditing |
@@ -312,17 +342,17 @@ go mod download
 go test -v -count=1 ./...
 ```
 
-46 test functions cover: key generation, prefix validation, config validation (including
-minimum key length), collection schema, `ensureCollection` bootstrap/no-op/migration of a legacy
+54 test functions cover: key generation, prefix validation, config validation (including
+minimum key length and access verbs), collection schema, `ensureCollection` bootstrap/no-op/migration of a legacy
 schema, middleware authentication (valid key, disabled key, wrong prefix, nonexistent key, JWT skip,
 guest pass-through), creating keys through the built-in API (success, one-time raw key, hidden
 `key_hash`, server-owned fields, name/owner validation, guest rejection, duplicate names, expiry
 formats, `MaxKeysPerUser`, superuser creation on behalf of a user), updating keys (rename, disable,
 expiry, immutable fields, `key_hash` spoof attempts, empty name, ownership and auth), deleting keys
-(owner, other user, guest), the batch API, an end-to-end create → authenticate → revoke flow, and
-rejection of key management (list, view, create, update, delete, and batch create) when the caller
-authenticated with an API key. A JWT sent alongside an API key can still manage keys, and an API
-key can still read other collections. A valid API key is rejected on `auth-refresh`,
+(owner, other user, guest), the batch API, an end-to-end create → authenticate → revoke flow,
+rejection of key management when the caller authenticated with an API key, and collection permissions
+(inherit, empty object, wildcard, named override, global ceiling, alias rejection, batch). A JWT is
+not limited by the key ceiling. A valid API key is rejected on `auth-refresh`,
 `auth-with-*`, `request-email-change` and `impersonate`; a JWT can still refresh, and a
 stale key header does not block password login.
 
@@ -333,7 +363,8 @@ stale key header does not block password login.
 ├── collection.go            # desiredCollection(), ensureCollection()
 ├── keygen.go                # generateAPIKey(), validateKeyPrefix(), MinKeyLength
 ├── middleware.go             # apiKeyAuthMiddleware()
-├── hooks.go                  # request hooks: key generation, immutability, API-key management block
+├── permissions.go            # collection access grants and request checks
+├── hooks.go                  # request hooks: key generation, immutability, permissions, API-key blocks
 ├── apikeyauth_test.go       # Unit + integration tests
 ├── api-key-plugin-design.md # Full design document
 ├── README.md

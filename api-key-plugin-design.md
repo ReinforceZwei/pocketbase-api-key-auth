@@ -627,6 +627,7 @@ API for the `apiKeys` collection, plus the authentication middleware.
 | Create rule `@request.auth.id != '' && user = @request.auth.id` | Rejects guest and impersonating creates before the hook runs; the hook then forces the stored owner |
 | API key cannot manage `apiKeys` | Keys are full user impersonation. A leaked key must not mint, list, extend or delete keys. Enforced with a request-store flag checked in the record hooks, because the batch API overwrites `@request.context` but copies the store |
 | API key cannot call auth token endpoints | `auth-refresh`, `auth-with-*`, `request-email-change` and `impersonate` mint a JWT or change the account. Checked in the middleware after the key validates, so an invalid header still falls through to password login |
+| Collection permissions are five verbs, no aliases | `list`, `view`, `create`, `update`, `delete` only. Null inherits the global ceiling, `{}` denies every collection, and a named entry replaces `*`. A verb must be inside both the key grant and the ceiling; the value is not rewritten |
 | `desiredCollection()` as schema source of truth | Single place to update; no SQL migration files; no version tracking |
 | Silently skip invalid keys (no error response) | Mirrors `loadAuthToken()` behavior; lets downstream `RequireAuth` decide the 401 |
 | Configurable header name (not `Authorization`) | Avoids collision with JWT; customer can choose their own header convention |

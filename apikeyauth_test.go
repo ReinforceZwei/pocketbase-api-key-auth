@@ -145,10 +145,10 @@ func TestDesiredCollection(t *testing.T) {
 		fieldNames[i] = f.GetName()
 	}
 
-	expectedFields := []string{"name", "key_hash", "key_prefix", "user", "disabled", "expires_at", "created", "updated"}
-	// Field count: 8 custom fields + 1 auto system field (id) = 9
-	if len(c.Fields) != 9 {
-		t.Errorf("expected 9 fields (8 custom + id), got %d", len(c.Fields))
+	expectedFields := []string{"name", "key_hash", "key_prefix", "user", "disabled", "expires_at", "permissions", "created", "updated"}
+	// Field count: 9 custom fields + 1 auto system field (id) = 10
+	if len(c.Fields) != 10 {
+		t.Errorf("expected 10 fields (9 custom + id), got %d", len(c.Fields))
 	}
 
 	for _, name := range expectedFields {
@@ -217,6 +217,12 @@ func TestDefaultConfig(t *testing.T) {
 	}
 	if cfg.MaxKeysPerUser != 0 {
 		t.Errorf("expected MaxKeysPerUser 0, got %d", cfg.MaxKeysPerUser)
+	}
+	if cfg.DefaultAccess != verbAll {
+		t.Errorf("expected default access to allow every verb, got %b", cfg.DefaultAccess)
+	}
+	if cfg.CollectionAccess == nil {
+		t.Error("expected CollectionAccess to be initialized")
 	}
 }
 
@@ -1990,4 +1996,285 @@ func TestStaleAPIKeyDoesNotBlockPasswordLogin(t *testing.T) {
 	for _, s := range scenarios {
 		s.Test(t)
 	}
+}
+
+func ensureOpenCollection(tb testing.TB, app *tests.TestApp, name string) {
+	collection := core.NewCollection(core.CollectionTypeBase, name)
+	collection.Fields.Add(&core.TextField{Name: "title"})
+	open := ""
+	collection.ListRule = &open
+	collection.ViewRule = &open
+	collection.CreateRule = &open
+	collection.UpdateRule = &open
+	collection.DeleteRule = &open
+	if err := app.Save(collection); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func setKeyPermissions(tb testing.TB, app *tests.TestApp, cfg Config, recordId, raw string) {
+	record, err := app.FindRecordById(cfg.CollectionName, recordId)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	record.Set(permissionsField, raw)
+	if err := app.Save(record); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func seedPost(tb testing.TB, app *tests.TestApp, title string) string {
+	collection, err := app.FindCollectionByNameOrId("posts")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	record := core.NewRecord(collection)
+	record.Set("title", title)
+	if err := app.Save(record); err != nil {
+		tb.Fatal(err)
+	}
+	return record.Id
+}
+
+func TestAPIKeyPermissions(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenarios []tests.ApiScenario
+	scenarios = []tests.ApiScenario{
+		{
+			Name:   "null permissions inherit the default ceiling",
+			Method: http.MethodPost,
+			URL:    "/api/collections/posts/records",
+			Body:   strings.NewReader(`{"title":"created"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, _ = bindAPIKeyAuth(tb, app, e, cfg, &scenarios[0].Headers)
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"title":"created"`},
+		},
+		{
+			Name:   "list does not include view",
+			Method: http.MethodGet,
+			URL:    "",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[1].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"]}`)
+				postId := seedPost(tb, app, "hello")
+				scenarios[1].URL = "/api/collections/posts/records/" + postId
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{`"status":403`, permissionDeniedMessage(AccessView, "posts")},
+		},
+		{
+			Name:   "list is allowed when it is the only verb",
+			Method: http.MethodGet,
+			URL:    "/api/collections/posts/records",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[2].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"]}`)
+				seedPost(tb, app, "hello")
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"title":"hello"`},
+		},
+		{
+			Name:   "an empty permissions object denies every collection",
+			Method: http.MethodGet,
+			URL:    "/api/collections/posts/records",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[3].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{}`)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessList, "posts")},
+		},
+		{
+			Name:   "a named entry replaces the wildcard",
+			Method: http.MethodGet,
+			URL:    "/api/collections/users/records/" + testUserId,
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[4].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"*":["view"],"posts":["list"]}`)
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"id":"` + testUserId + `"`},
+		},
+		{
+			Name:   "the wildcard does not grant a verb removed by a named entry",
+			Method: http.MethodGet,
+			URL:    "",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[5].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"*":["view"],"posts":["list"]}`)
+				postId := seedPost(tb, app, "hello")
+				scenarios[5].URL = "/api/collections/posts/records/" + postId
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessView, "posts")},
+		},
+	}
+
+	for i := range scenarios {
+		scenarios[i].Test(t)
+	}
+}
+
+func TestAPIKeyPermissionCeilingAndValidation(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+	WithCollectionAccess("posts", AccessList)(&cfg)
+
+	var scenarios []tests.ApiScenario
+	scenarios = []tests.ApiScenario{
+		{
+			Name:   "a null key cannot exceed the global ceiling",
+			Method: http.MethodPost,
+			URL:    "/api/collections/posts/records",
+			Body:   strings.NewReader(`{"title":"nope"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, _ = bindAPIKeyAuth(tb, app, e, cfg, &scenarios[0].Headers)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessCreate, "posts")},
+		},
+		{
+			Name:   "JWT is not limited by the API key ceiling",
+			Method: http.MethodPost,
+			URL:    "/api/collections/posts/records",
+			Body:   strings.NewReader(`{"title":"from-jwt"}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				e.Router.BindFunc(apiKeyAuthMiddleware(app, cfg))
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"title":"from-jwt"`},
+		},
+		{
+			Name:   "aliases are rejected when creating a key",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"bad","user":"` + testUserId + `","permissions":{"posts":["read"]}}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+			},
+			ExpectedStatus:  400,
+			ExpectedContent: []string{"Invalid permissions", "unknown access"},
+		},
+		{
+			Name:   "a key cannot be granted more than the ceiling",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"wide","user":"` + testUserId + `","permissions":{"posts":["list","view"]}}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+			},
+			ExpectedStatus:  400,
+			ExpectedContent: []string{"exceeds its access ceiling"},
+		},
+		{
+			Name:   "the apiKeys collection cannot be named in permissions",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"self","user":"` + testUserId + `","permissions":{"apiKeys":["list"]}}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, DefaultConfig())
+			},
+			ExpectedStatus:  400,
+			ExpectedContent: []string{"cannot be granted"},
+		},
+		{
+			Name:   "an unknown collection is rejected",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"missing","user":"` + testUserId + `","permissions":{"nope":["list"]}}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, DefaultConfig())
+			},
+			ExpectedStatus:  400,
+			ExpectedContent: []string{"unknown collection"},
+		},
+	}
+
+	for i := range scenarios {
+		scenarios[i].Test(t)
+	}
+}
+
+func TestAPIKeyBatchRespectsPermissions(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenario tests.ApiScenario
+	scenario = tests.ApiScenario{
+		Name:   "batch create is rejected when the key cannot create",
+		Method: http.MethodPost,
+		URL:    "/api/batch",
+		Body: strings.NewReader(`{"requests":[{"method":"POST",` +
+			`"url":"/api/collections/posts/records",` +
+			`"body":{"title":"batched"}}]}`),
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			bootstrapHooks(app, tb, cfg)
+			ensureOpenCollection(tb, app, "posts")
+			_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenario.Headers)
+			setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"]}`)
+
+			settings := app.Settings()
+			settings.Batch.Enabled = true
+			if err := app.Save(settings); err != nil {
+				tb.Fatal(err)
+			}
+		},
+		ExpectedStatus: 400,
+		ExpectedContent: []string{
+			"batch_request_failed",
+			permissionDeniedMessage(AccessCreate, "posts"),
+		},
+		AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+			records, err := app.FindRecordsByFilter("posts", "title = 'batched'", "", 0, 0)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			if len(records) != 0 {
+				tb.Fatal("expected the batched post not to be saved")
+			}
+		},
+	}
+
+	scenario.Test(t)
 }

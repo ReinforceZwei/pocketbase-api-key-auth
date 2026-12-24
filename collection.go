@@ -51,6 +51,15 @@ func desiredCollection(cfg Config) *core.Collection {
 		Name: "expires_at",
 	})
 
+	// permissions: optional per-key collection access.
+	// Null inherits the global ceiling. {} denies every collection.
+	// "*" covers collections that are not named. Each value is an array of
+	// list, view, create, update and delete. Aliases are not accepted.
+	c.Fields.Add(&core.JSONField{
+		Name: permissionsField,
+		Help: "Null inherits the global ceiling. {} denies every collection. \"*\" covers unnamed collections. Values are arrays of list, view, create, update, delete.",
+	})
+
 	// created / updated: autodate fields, so that the built-in API responses
 	// carry the same timestamps as any other PocketBase collection.
 	c.Fields.Add(&core.AutodateField{
