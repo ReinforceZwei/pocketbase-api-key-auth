@@ -42,17 +42,30 @@ type Config struct {
 	// MaxKeysPerUser limits how many active keys a single user can have.
 	// 0 = unlimited. Default: 0
 	MaxKeysPerUser int
+
+	// DefaultAccess is the ceiling for collections not named in CollectionAccess.
+	// Default: list, view, create, update and delete.
+	// An empty set denies every collection that has no explicit ceiling.
+	DefaultAccess verbSet
+
+	// CollectionAccess replaces DefaultAccess for one collection name.
+	// An empty set denies that collection. "*" is not a valid name.
+	CollectionAccess map[string]verbSet
+
+	configErr error
 }
 
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
-		CollectionName: "apiKeys",
-		CollectionID:   "pbc_apikeys_plugin",
-		HeaderName:     "X-API-Key",
-		KeyPrefix:      "pbk_",
-		KeyLength:      43,
-		MaxKeysPerUser: 0,
+		CollectionName:   "apiKeys",
+		CollectionID:     "pbc_apikeys_plugin",
+		HeaderName:       "X-API-Key",
+		KeyPrefix:        "pbk_",
+		KeyLength:        43,
+		MaxKeysPerUser:   0,
+		DefaultAccess:    verbAll,
+		CollectionAccess: map[string]verbSet{},
 	}
 }
 
@@ -87,6 +100,41 @@ func WithKeyLength(length int) Option {
 // WithMaxKeysPerUser limits how many active keys a user can create.
 func WithMaxKeysPerUser(max int) Option {
 	return func(c *Config) { c.MaxKeysPerUser = max }
+}
+
+// WithDefaultAccess replaces the ceiling used for collections without an
+// explicit [WithCollectionAccess] entry. The verbs are list, view, create,
+// update and delete. Calling it with no verbs denies those collections.
+func WithDefaultAccess(verbs ...string) Option {
+	return func(c *Config) {
+		set, err := parseVerbs(verbs)
+		if err != nil {
+			c.configErr = fmt.Errorf("default access: %w", err)
+			return
+		}
+		c.DefaultAccess = set
+	}
+}
+
+// WithCollectionAccess sets the ceiling for one collection name.
+// It replaces any previous ceiling for that name, including the default.
+// An empty verb list denies the collection. The name must not be "*".
+func WithCollectionAccess(name string, verbs ...string) Option {
+	return func(c *Config) {
+		if c.CollectionAccess == nil {
+			c.CollectionAccess = map[string]verbSet{}
+		}
+		set, err := parseVerbs(verbs)
+		if err != nil {
+			c.configErr = fmt.Errorf("collection access %q: %w", name, err)
+			return
+		}
+		if name == "" || name == permissionWildcard {
+			c.configErr = fmt.Errorf("collection access name %q is invalid; use WithDefaultAccess for the default ceiling", name)
+			return
+		}
+		c.CollectionAccess[name] = set
+	}
 }
 
 // Register wires the plugin into a PocketBase app.
@@ -130,6 +178,15 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.KeyLength < MinKeyLength {
 		return fmt.Errorf("key length must be at least %d, got %d", MinKeyLength, cfg.KeyLength)
+	}
+	if cfg.configErr != nil {
+		return cfg.configErr
+	}
+	if _, ok := cfg.CollectionAccess[cfg.CollectionName]; ok {
+		return fmt.Errorf("collection access cannot grant %q", cfg.CollectionName)
+	}
+	if _, ok := cfg.CollectionAccess[permissionWildcard]; ok {
+		return fmt.Errorf("collection access cannot use %q; use WithDefaultAccess", permissionWildcard)
 	}
 	return nil
 }

@@ -119,6 +119,9 @@ func registerRequestHooks(app core.App, cfg Config) {
 		if err := validateExpiresAt(e, body); err != nil {
 			return err
 		}
+		if err := rejectInvalidPermissions(e, cfg, body); err != nil {
+			return err
+		}
 
 		if cfg.MaxKeysPerUser > 0 {
 			activeKeys, err := e.App.FindRecordsByFilter(
@@ -172,6 +175,9 @@ func registerRequestHooks(app core.App, cfg Config) {
 		if err := validateExpiresAt(e, body); err != nil {
 			return err
 		}
+		if err := rejectInvalidPermissions(e, cfg, body); err != nil {
+			return err
+		}
 
 		// Restore the server owned values from the stored record. Without this a
 		// client could hand its key over to another user through "user", or
@@ -187,6 +193,44 @@ func registerRequestHooks(app core.App, cfg Config) {
 		return e.Next()
 	})
 
+	// Record hooks are not tagged, so they also run for batch subrequests.
+	// The apiKeys hooks above are registered first and keep their own error.
+	app.OnRecordsListRequest().BindFunc(func(e *core.RecordsListRequestEvent) error {
+		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessList); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+	app.OnRecordViewRequest().BindFunc(func(e *core.RecordRequestEvent) error {
+		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessView); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+	app.OnRecordCreateRequest().BindFunc(func(e *core.RecordRequestEvent) error {
+		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessCreate); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+	app.OnRecordUpdateRequest().BindFunc(func(e *core.RecordRequestEvent) error {
+		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessUpdate); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+	app.OnRecordDeleteRequest().BindFunc(func(e *core.RecordRequestEvent) error {
+		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessDelete); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+	app.OnRealtimeSubscribeRequest().BindFunc(func(e *core.RealtimeSubscribeRequestEvent) error {
+		if err := enforceRealtimePermissions(e, cfg); err != nil {
+			return err
+		}
+		return e.Next()
+	})
 }
 
 // requestBody re-reads the raw submitted request body.
@@ -204,6 +248,54 @@ func requestBody(e *core.RecordRequestEvent) (map[string]any, error) {
 	}
 
 	return body, nil
+}
+
+func rejectInvalidPermissions(e *core.RecordRequestEvent, cfg Config, body map[string]any) error {
+	raw, present := body[permissionsField]
+	if err := validateSubmittedPermissions(e.App, cfg, raw, present); err != nil {
+		return e.BadRequestError(err.Error(), nil)
+	}
+	return nil
+}
+
+// enforceAPIKeyPermission applies a stored key grant. JWT requests are ignored.
+// A missing grant fails closed. The plugin collection keeps its management error.
+func enforceAPIKeyPermission(e *core.RequestEvent, cfg Config, collection *core.Collection, verb string) error {
+	if e.Get(requestStoreKeyAPIKeyAuth) == nil {
+		return nil
+	}
+	grant, ok := e.Get(requestStoreKeyAPIKeyPermissions).(permissionGrant)
+	if !ok {
+		grant = denyGrant()
+	}
+	return denyAPIKeyCollectionAction(e, cfg, grant, collection, verb)
+}
+
+func enforceRealtimePermissions(e *core.RealtimeSubscribeRequestEvent, cfg Config) error {
+	if e.Get(requestStoreKeyAPIKeyAuth) == nil {
+		return nil
+	}
+	grant, ok := e.Get(requestStoreKeyAPIKeyPermissions).(permissionGrant)
+	if !ok {
+		grant = denyGrant()
+	}
+	for _, topic := range e.Subscriptions {
+		collectionName, verb, skip, malformed := subscriptionAccess(topic)
+		if skip {
+			continue
+		}
+		if malformed {
+			return e.BadRequestError("Invalid realtime subscription.", nil)
+		}
+		collection, err := e.App.FindCachedCollectionByNameOrId(collectionName)
+		if err != nil || collection == nil {
+			return e.BadRequestError("Invalid realtime subscription.", nil)
+		}
+		if err := denyAPIKeyCollectionAction(e.RequestEvent, cfg, grant, collection, verb); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // trimName normalizes the user supplied label, mirroring the old handlers.
