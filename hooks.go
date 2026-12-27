@@ -199,10 +199,16 @@ func registerRequestHooks(app core.App, cfg Config) {
 		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessList); err != nil {
 			return err
 		}
+		if err := enforceAPIKeyExpand(e.RequestEvent, cfg, e.Collection, requestExpandParam(e.RequestEvent)); err != nil {
+			return err
+		}
 		return e.Next()
 	})
 	app.OnRecordViewRequest().BindFunc(func(e *core.RecordRequestEvent) error {
 		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessView); err != nil {
+			return err
+		}
+		if err := enforceAPIKeyExpand(e.RequestEvent, cfg, e.Collection, requestExpandParam(e.RequestEvent)); err != nil {
 			return err
 		}
 		return e.Next()
@@ -211,10 +217,16 @@ func registerRequestHooks(app core.App, cfg Config) {
 		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessCreate); err != nil {
 			return err
 		}
+		if err := enforceAPIKeyExpand(e.RequestEvent, cfg, e.Collection, requestExpandParam(e.RequestEvent)); err != nil {
+			return err
+		}
 		return e.Next()
 	})
 	app.OnRecordUpdateRequest().BindFunc(func(e *core.RecordRequestEvent) error {
 		if err := enforceAPIKeyPermission(e.RequestEvent, cfg, e.Collection, AccessUpdate); err != nil {
+			return err
+		}
+		if err := enforceAPIKeyExpand(e.RequestEvent, cfg, e.Collection, requestExpandParam(e.RequestEvent)); err != nil {
 			return err
 		}
 		return e.Next()
@@ -231,6 +243,39 @@ func registerRequestHooks(app core.App, cfg Config) {
 		}
 		return e.Next()
 	})
+
+	app.OnFileTokenRequest().BindFunc(func(e *core.FileTokenRequestEvent) error {
+		if err := rejectAPIKeyProtectedFiles(e.RequestEvent, cfg); err != nil {
+			return err
+		}
+		return e.Next()
+	})
+	app.OnFileDownloadRequest().BindFunc(func(e *core.FileDownloadRequestEvent) error {
+		if e.FileField != nil && e.FileField.Protected {
+			if err := rejectAPIKeyProtectedFiles(e.RequestEvent, cfg); err != nil {
+				return err
+			}
+		}
+		return e.Next()
+	})
+}
+
+// apiKeyProtectedFilesForbidden is returned when protected-file access is
+// disabled and an API-key request tries to mint a file token or download a
+// protected file. File tokens are owner tokens, so minting one would otherwise
+// let the key download with ?token= and skip the API key header.
+const apiKeyProtectedFilesForbidden = "API keys cannot access protected files."
+
+// rejectAPIKeyProtectedFiles blocks protected-file access for API keys unless
+// the plugin is configured to allow it. JWT requests are left unchanged.
+func rejectAPIKeyProtectedFiles(e *core.RequestEvent, cfg Config) error {
+	if e == nil || cfg.AllowProtectedFiles {
+		return nil
+	}
+	if e.Get(requestStoreKeyAPIKeyAuth) == nil {
+		return nil
+	}
+	return e.ForbiddenError(apiKeyProtectedFilesForbidden, nil)
 }
 
 // requestBody re-reads the raw submitted request body.
@@ -292,6 +337,9 @@ func enforceRealtimePermissions(e *core.RealtimeSubscribeRequestEvent, cfg Confi
 			return e.BadRequestError("Invalid realtime subscription.", nil)
 		}
 		if err := denyAPIKeyCollectionAction(e.RequestEvent, cfg, grant, collection, verb); err != nil {
+			return err
+		}
+		if err := enforceAPIKeyExpand(e.RequestEvent, cfg, collection, subscriptionExpand(topic)); err != nil {
 			return err
 		}
 	}

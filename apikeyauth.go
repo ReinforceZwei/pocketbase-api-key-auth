@@ -52,20 +52,26 @@ type Config struct {
 	// An empty set denies that collection. "*" is not a valid name.
 	CollectionAccess map[string]verbSet
 
+	// AllowProtectedFiles controls whether an API key may download protected
+	// files and mint file tokens. Default: false. Unprotected files still
+	// follow the key's view permission. JWT file-token behaviour is unchanged.
+	AllowProtectedFiles bool
+
 	configErr error
 }
 
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
-		CollectionName:   "apiKeys",
-		CollectionID:     "pbc_apikeys_plugin",
-		HeaderName:       "X-API-Key",
-		KeyPrefix:        "pbk_",
-		KeyLength:        43,
-		MaxKeysPerUser:   0,
-		DefaultAccess:    verbAll,
-		CollectionAccess: map[string]verbSet{},
+		CollectionName:      "apiKeys",
+		CollectionID:        "pbc_apikeys_plugin",
+		HeaderName:          "X-API-Key",
+		KeyPrefix:           "pbk_",
+		KeyLength:           43,
+		MaxKeysPerUser:      0,
+		DefaultAccess:       verbAll,
+		CollectionAccess:    map[string]verbSet{},
+		AllowProtectedFiles: false,
 	}
 }
 
@@ -100,6 +106,12 @@ func WithKeyLength(length int) Option {
 // WithMaxKeysPerUser limits how many active keys a user can create.
 func WithMaxKeysPerUser(max int) Option {
 	return func(c *Config) { c.MaxKeysPerUser = max }
+}
+
+// WithAllowProtectedFiles allows or disallows API keys from downloading
+// protected files and from minting file tokens. The default is false.
+func WithAllowProtectedFiles(allow bool) Option {
+	return func(c *Config) { c.AllowProtectedFiles = allow }
 }
 
 // WithDefaultAccess replaces the ceiling used for collections without an
