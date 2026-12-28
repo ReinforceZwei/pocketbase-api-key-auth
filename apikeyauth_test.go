@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"ganigeorgiev.com/pocketbase/pocketbase/tests"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/security"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/subscriptions"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 )
 
@@ -145,10 +147,10 @@ func TestDesiredCollection(t *testing.T) {
 		fieldNames[i] = f.GetName()
 	}
 
-	expectedFields := []string{"name", "key_hash", "key_prefix", "user", "disabled", "expires_at", "created", "updated"}
-	// Field count: 8 custom fields + 1 auto system field (id) = 9
-	if len(c.Fields) != 9 {
-		t.Errorf("expected 9 fields (8 custom + id), got %d", len(c.Fields))
+	expectedFields := []string{"name", "key_hash", "key_prefix", "user", "disabled", "expires_at", "permissions", "created", "updated"}
+	// Field count: 9 custom fields + 1 auto system field (id) = 10
+	if len(c.Fields) != 10 {
+		t.Errorf("expected 10 fields (9 custom + id), got %d", len(c.Fields))
 	}
 
 	for _, name := range expectedFields {
@@ -218,6 +220,15 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.MaxKeysPerUser != 0 {
 		t.Errorf("expected MaxKeysPerUser 0, got %d", cfg.MaxKeysPerUser)
 	}
+	if cfg.DefaultAccess != verbAll {
+		t.Errorf("expected default access to allow every verb, got %b", cfg.DefaultAccess)
+	}
+	if cfg.CollectionAccess == nil {
+		t.Error("expected CollectionAccess to be initialized")
+	}
+	if cfg.AllowProtectedFiles {
+		t.Error("expected AllowProtectedFiles to default to false")
+	}
 }
 
 func TestConfigOptions(t *testing.T) {
@@ -228,6 +239,7 @@ func TestConfigOptions(t *testing.T) {
 	WithKeyPrefix("myapp_")(&cfg)
 	WithKeyLength(20)(&cfg)
 	WithMaxKeysPerUser(5)(&cfg)
+	WithAllowProtectedFiles(true)(&cfg)
 
 	if cfg.CollectionName != "my_keys" {
 		t.Errorf("WithCollectionName failed: got %q", cfg.CollectionName)
@@ -246,6 +258,9 @@ func TestConfigOptions(t *testing.T) {
 	}
 	if cfg.MaxKeysPerUser != 5 {
 		t.Errorf("WithMaxKeysPerUser failed: got %d", cfg.MaxKeysPerUser)
+	}
+	if !cfg.AllowProtectedFiles {
+		t.Error("WithAllowProtectedFiles failed: got false")
 	}
 }
 
@@ -1989,5 +2004,826 @@ func TestStaleAPIKeyDoesNotBlockPasswordLogin(t *testing.T) {
 
 	for _, s := range scenarios {
 		s.Test(t)
+	}
+}
+
+func ensureOpenCollection(tb testing.TB, app *tests.TestApp, name string) {
+	collection := core.NewCollection(core.CollectionTypeBase, name)
+	collection.Fields.Add(&core.TextField{Name: "title"})
+	open := ""
+	collection.ListRule = &open
+	collection.ViewRule = &open
+	collection.CreateRule = &open
+	collection.UpdateRule = &open
+	collection.DeleteRule = &open
+	if err := app.Save(collection); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func setKeyPermissions(tb testing.TB, app *tests.TestApp, cfg Config, recordId, raw string) {
+	record, err := app.FindRecordById(cfg.CollectionName, recordId)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	record.Set(permissionsField, raw)
+	if err := app.Save(record); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func seedPost(tb testing.TB, app *tests.TestApp, title string) string {
+	collection, err := app.FindCollectionByNameOrId("posts")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	record := core.NewRecord(collection)
+	record.Set("title", title)
+	if err := app.Save(record); err != nil {
+		tb.Fatal(err)
+	}
+	return record.Id
+}
+
+func TestAPIKeyPermissions(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenarios []tests.ApiScenario
+	scenarios = []tests.ApiScenario{
+		{
+			Name:   "null permissions inherit the default ceiling",
+			Method: http.MethodPost,
+			URL:    "/api/collections/posts/records",
+			Body:   strings.NewReader(`{"title":"created"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, _ = bindAPIKeyAuth(tb, app, e, cfg, &scenarios[0].Headers)
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"title":"created"`},
+		},
+		{
+			Name:   "list does not include view",
+			Method: http.MethodGet,
+			URL:    "",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[1].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"]}`)
+				postId := seedPost(tb, app, "hello")
+				scenarios[1].URL = "/api/collections/posts/records/" + postId
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{`"status":403`, permissionDeniedMessage(AccessView, "posts")},
+		},
+		{
+			Name:   "list is allowed when it is the only verb",
+			Method: http.MethodGet,
+			URL:    "/api/collections/posts/records",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[2].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"]}`)
+				seedPost(tb, app, "hello")
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"title":"hello"`},
+		},
+		{
+			Name:   "an empty permissions object denies every collection",
+			Method: http.MethodGet,
+			URL:    "/api/collections/posts/records",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[3].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{}`)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessList, "posts")},
+		},
+		{
+			Name:   "a named entry replaces the wildcard",
+			Method: http.MethodGet,
+			URL:    "/api/collections/users/records/" + testUserId,
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[4].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"*":["view"],"posts":["list"]}`)
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"id":"` + testUserId + `"`},
+		},
+		{
+			Name:   "the wildcard does not grant a verb removed by a named entry",
+			Method: http.MethodGet,
+			URL:    "",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[5].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"*":["view"],"posts":["list"]}`)
+				postId := seedPost(tb, app, "hello")
+				scenarios[5].URL = "/api/collections/posts/records/" + postId
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessView, "posts")},
+		},
+	}
+
+	for i := range scenarios {
+		scenarios[i].Test(t)
+	}
+}
+
+func TestAPIKeyPermissionCeilingAndValidation(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+	WithCollectionAccess("posts", AccessList)(&cfg)
+
+	var scenarios []tests.ApiScenario
+	scenarios = []tests.ApiScenario{
+		{
+			Name:   "a null key cannot exceed the global ceiling",
+			Method: http.MethodPost,
+			URL:    "/api/collections/posts/records",
+			Body:   strings.NewReader(`{"title":"nope"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				_, _ = bindAPIKeyAuth(tb, app, e, cfg, &scenarios[0].Headers)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessCreate, "posts")},
+		},
+		{
+			Name:   "JWT is not limited by the API key ceiling",
+			Method: http.MethodPost,
+			URL:    "/api/collections/posts/records",
+			Body:   strings.NewReader(`{"title":"from-jwt"}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+				e.Router.BindFunc(apiKeyAuthMiddleware(app, cfg))
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"title":"from-jwt"`},
+		},
+		{
+			Name:   "aliases are rejected when creating a key",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"bad","user":"` + testUserId + `","permissions":{"posts":["read"]}}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+			},
+			ExpectedStatus:  400,
+			ExpectedContent: []string{"Invalid permissions", "unknown access"},
+		},
+		{
+			Name:   "a key cannot be granted more than the ceiling",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"wide","user":"` + testUserId + `","permissions":{"posts":["list","view"]}}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				ensureOpenCollection(tb, app, "posts")
+			},
+			ExpectedStatus:  400,
+			ExpectedContent: []string{"exceeds its access ceiling"},
+		},
+		{
+			Name:   "the apiKeys collection cannot be named in permissions",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"self","user":"` + testUserId + `","permissions":{"apiKeys":["list"]}}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, DefaultConfig())
+			},
+			ExpectedStatus:  400,
+			ExpectedContent: []string{"cannot be granted"},
+		},
+		{
+			Name:   "an unknown collection is rejected",
+			Method: http.MethodPost,
+			URL:    recordsURL,
+			Body:   strings.NewReader(`{"name":"missing","user":"` + testUserId + `","permissions":{"nope":["list"]}}`),
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, DefaultConfig())
+			},
+			ExpectedStatus:  400,
+			ExpectedContent: []string{"unknown collection"},
+		},
+	}
+
+	for i := range scenarios {
+		scenarios[i].Test(t)
+	}
+}
+
+func TestAPIKeyBatchRespectsPermissions(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenario tests.ApiScenario
+	scenario = tests.ApiScenario{
+		Name:   "batch create is rejected when the key cannot create",
+		Method: http.MethodPost,
+		URL:    "/api/batch",
+		Body: strings.NewReader(`{"requests":[{"method":"POST",` +
+			`"url":"/api/collections/posts/records",` +
+			`"body":{"title":"batched"}}]}`),
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			bootstrapHooks(app, tb, cfg)
+			ensureOpenCollection(tb, app, "posts")
+			_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenario.Headers)
+			setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"]}`)
+
+			settings := app.Settings()
+			settings.Batch.Enabled = true
+			if err := app.Save(settings); err != nil {
+				tb.Fatal(err)
+			}
+		},
+		ExpectedStatus: 400,
+		ExpectedContent: []string{
+			"batch_request_failed",
+			permissionDeniedMessage(AccessCreate, "posts"),
+		},
+		AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+			records, err := app.FindRecordsByFilter("posts", "title = 'batched'", "", 0, 0)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			if len(records) != 0 {
+				tb.Fatal("expected the batched post not to be saved")
+			}
+		},
+	}
+
+	scenario.Test(t)
+}
+
+func TestAPIKeyExpandRespectsPermissions(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+
+	var scenarios []tests.ApiScenario
+	scenarios = []tests.ApiScenario{
+		{
+			Name:   "list expand is rejected when the key cannot view the related collection",
+			Method: http.MethodGet,
+			URL:    "/api/collections/posts/records?expand=author",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				seedExpandFixture(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[0].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list","view"]}`)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessView, "authors")},
+		},
+		{
+			Name:   "list expand succeeds when the key can view the related collection",
+			Method: http.MethodGet,
+			URL:    "/api/collections/posts/records?expand=author",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				seedExpandFixture(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[1].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list","view"],"authors":["view"]}`)
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"title":"hello"`, `"expand"`, `"title":"ada"`},
+		},
+		{
+			Name:   "view expand checks nested collections",
+			Method: http.MethodGet,
+			URL:    "",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				ids := seedExpandFixture(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[2].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["view"],"authors":["view"]}`)
+				scenarios[2].URL = "/api/collections/posts/records/" + ids.postId + "?expand=author.team"
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessView, "teams")},
+		},
+		{
+			Name:   "view expand checks back-relations",
+			Method: http.MethodGet,
+			URL:    "",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				ids := seedExpandFixture(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[3].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["view"]}`)
+				scenarios[3].URL = "/api/collections/posts/records/" + ids.postId + "?expand=comments_via_post"
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessView, "comments")},
+		},
+		{
+			Name:   "an expand path PocketBase cannot resolve keeps the existing response",
+			Method: http.MethodGet,
+			URL:    "/api/collections/posts/records?expand=missing",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				seedExpandFixture(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[4].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"]}`)
+			},
+			ExpectedStatus:     200,
+			ExpectedContent:    []string{`"title":"hello"`},
+			NotExpectedContent: []string{permissionDeniedMessage(AccessView, "missing")},
+		},
+		{
+			Name:   "create expand is rejected before the record is saved",
+			Method: http.MethodPost,
+			URL:    "/api/collections/posts/records?expand=author",
+			Body:   strings.NewReader(`{"title":"created-expand"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				seedExpandFixture(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[5].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["create"]}`)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessView, "authors")},
+			AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+				records, err := app.FindRecordsByFilter("posts", "title = 'created-expand'", "", 0, 0)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				if len(records) != 0 {
+					tb.Fatal("expected the expanded create not to be saved")
+				}
+			},
+		},
+		{
+			Name:   "update expand is rejected when the related collection is denied",
+			Method: http.MethodPatch,
+			URL:    "",
+			Body:   strings.NewReader(`{"title":"updated-expand"}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				ids := seedExpandFixture(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[6].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["update"]}`)
+				scenarios[6].URL = "/api/collections/posts/records/" + ids.postId + "?expand=author"
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{permissionDeniedMessage(AccessView, "authors")},
+		},
+		{
+			Name:   "JWT expand is not filtered by API key permissions",
+			Method: http.MethodGet,
+			URL:    "/api/collections/posts/records?expand=author",
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				seedExpandFixture(tb, app)
+				bootstrapHooks(app, tb, cfg)
+				e.Router.BindFunc(apiKeyAuthMiddleware(app, cfg))
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"expand"`, `"title":"ada"`},
+		},
+		{
+			Name:   "batch expand is rejected when the related collection is denied",
+			Method: http.MethodPost,
+			URL:    "/api/batch",
+			Body: strings.NewReader(`{"requests":[{"method":"POST",` +
+				`"url":"/api/collections/posts/records?expand=author",` +
+				`"body":{"title":"batched-expand"}}]}`),
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				seedExpandFixture(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[8].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"posts":["create"]}`)
+				settings := app.Settings()
+				settings.Batch.Enabled = true
+				if err := app.Save(settings); err != nil {
+					tb.Fatal(err)
+				}
+			},
+			ExpectedStatus: 400,
+			ExpectedContent: []string{
+				"batch_request_failed",
+				permissionDeniedMessage(AccessView, "authors"),
+			},
+			AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+				records, err := app.FindRecordsByFilter("posts", "title = 'batched-expand'", "", 0, 0)
+				if err != nil {
+					tb.Fatal(err)
+				}
+				if len(records) != 0 {
+					tb.Fatal("expected the batched expand create not to be saved")
+				}
+			},
+		},
+	}
+
+	for i := range scenarios {
+		scenarios[i].Test(t)
+	}
+}
+
+func TestAPIKeyRealtimeExpandRespectsPermissions(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+	expandTopic := `posts/*?options={"query":{"expand":"author"}}`
+
+	deniedClient := subscriptions.NewDefaultClient()
+	deniedBody, err := json.Marshal(map[string]any{
+		"clientId":      deniedClient.Id(),
+		"subscriptions": []string{expandTopic},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var denied tests.ApiScenario
+	denied = tests.ApiScenario{
+		Name:   "realtime expand is rejected when the key cannot view the related collection",
+		Method: http.MethodPost,
+		URL:    "/api/realtime",
+		Body:   strings.NewReader(string(deniedBody)),
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			seedExpandFixture(tb, app)
+			_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &denied.Headers)
+			setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"]}`)
+			app.SubscriptionsBroker().Register(deniedClient)
+		},
+		AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+			app.SubscriptionsBroker().Unregister(deniedClient.Id())
+		},
+		ExpectedStatus:  403,
+		ExpectedContent: []string{permissionDeniedMessage(AccessView, "authors")},
+	}
+	denied.Test(t)
+
+	allowedClient := subscriptions.NewDefaultClient()
+	allowedBody, err := json.Marshal(map[string]any{
+		"clientId":      allowedClient.Id(),
+		"subscriptions": []string{expandTopic},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allowed tests.ApiScenario
+	allowed = tests.ApiScenario{
+		Name:   "realtime expand is accepted when the key can view the related collection",
+		Method: http.MethodPost,
+		URL:    "/api/realtime",
+		Body:   strings.NewReader(string(allowedBody)),
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			seedExpandFixture(tb, app)
+			_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &allowed.Headers)
+			setKeyPermissions(tb, app, cfg, recordId, `{"posts":["list"],"authors":["view"]}`)
+			app.SubscriptionsBroker().Register(allowedClient)
+		},
+		AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+			app.SubscriptionsBroker().Unregister(allowedClient.Id())
+		},
+		ExpectedStatus: 204,
+	}
+	allowed.Test(t)
+
+	jwtClient := subscriptions.NewDefaultClient()
+	jwtBody, err := json.Marshal(map[string]any{
+		"clientId":      jwtClient.Id(),
+		"subscriptions": []string{expandTopic},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwt := tests.ApiScenario{
+		Name:   "JWT realtime expand is not filtered",
+		Method: http.MethodPost,
+		URL:    "/api/realtime",
+		Body:   strings.NewReader(string(jwtBody)),
+		Headers: map[string]string{
+			"Authorization": testUserToken,
+		},
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			seedExpandFixture(tb, app)
+			bootstrapHooks(app, tb, cfg)
+			e.Router.BindFunc(apiKeyAuthMiddleware(app, cfg))
+			app.SubscriptionsBroker().Register(jwtClient)
+		},
+		AfterTestFunc: func(tb testing.TB, app *tests.TestApp, res *http.Response) {
+			app.SubscriptionsBroker().Unregister(jwtClient.Id())
+		},
+		ExpectedStatus: 204,
+	}
+	jwt.Test(t)
+}
+
+func TestAPIKeyProtectedFilesDefaultDisallow(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+	protectedURL := "/api/files/demo1/al1h9ijdeojtsjy/300_Jsjq7RdBgA.png"
+	unprotectedURL := "/api/files/demo1/84nmscqy84lsi1t/test_QZFjKjXchk.txt"
+
+	var scenarios []tests.ApiScenario
+	scenarios = []tests.ApiScenario{
+		{
+			Name:   "an API key cannot mint a file token by default",
+			Method: http.MethodPost,
+			URL:    "/api/files/token",
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				_, _ = bindAPIKeyAuth(tb, app, e, cfg, &scenarios[0].Headers)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{apiKeyProtectedFilesForbidden},
+		},
+		{
+			Name:   "an API key cannot download a protected file by default",
+			Method: http.MethodGet,
+			URL:    protectedURL,
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				openDemo1View(tb, app)
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[1].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"demo1":["view"]}`)
+			},
+			ExpectedStatus:  403,
+			ExpectedContent: []string{apiKeyProtectedFilesForbidden},
+		},
+		{
+			Name:   "an API key can still download an unprotected file",
+			Method: http.MethodGet,
+			URL:    unprotectedURL,
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &scenarios[2].Headers)
+				setKeyPermissions(tb, app, cfg, recordId, `{"demo1":["view"]}`)
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{"test"},
+		},
+		{
+			Name:   "JWT can still mint a file token",
+			Method: http.MethodPost,
+			URL:    "/api/files/token",
+			Headers: map[string]string{
+				"Authorization": testUserToken,
+			},
+			BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				bootstrapHooks(app, tb, cfg)
+				e.Router.BindFunc(apiKeyAuthMiddleware(app, cfg))
+			},
+			ExpectedStatus:  200,
+			ExpectedContent: []string{`"token":"`},
+		},
+	}
+
+	for i := range scenarios {
+		scenarios[i].Test(t)
+	}
+
+	assertJWTFileTokenDownloadsProtectedFile(t, cfg)
+	assertAPIKeyFileTokenBypass(t, cfg, false)
+}
+
+func TestAPIKeyProtectedFilesAllowed(t *testing.T) {
+	t.Parallel()
+
+	cfg := DefaultConfig()
+	WithAllowProtectedFiles(true)(&cfg)
+	protectedURL := "/api/files/demo1/al1h9ijdeojtsjy/300_Jsjq7RdBgA.png"
+
+	var tokenScenario tests.ApiScenario
+	tokenScenario = tests.ApiScenario{
+		Name:   "an API key can mint a file token when protected files are allowed",
+		Method: http.MethodPost,
+		URL:    "/api/files/token",
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			_, _ = bindAPIKeyAuth(tb, app, e, cfg, &tokenScenario.Headers)
+		},
+		ExpectedStatus:  200,
+		ExpectedContent: []string{`"token":"`},
+	}
+	tokenScenario.Test(t)
+
+	var download tests.ApiScenario
+	download = tests.ApiScenario{
+		Name:   "an API key can download a protected file the owner can view",
+		Method: http.MethodGet,
+		URL:    protectedURL,
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			openDemo1View(tb, app)
+			_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &download.Headers)
+			setKeyPermissions(tb, app, cfg, recordId, `{"demo1":["view"]}`)
+		},
+		ExpectedStatus:  200,
+		ExpectedContent: []string{"PNG"},
+	}
+	download.Test(t)
+
+	var denied tests.ApiScenario
+	denied = tests.ApiScenario{
+		Name:   "protected file download still requires view",
+		Method: http.MethodGet,
+		URL:    protectedURL,
+		BeforeTestFunc: func(tb testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+			openDemo1View(tb, app)
+			_, recordId := bindAPIKeyAuth(tb, app, e, cfg, &denied.Headers)
+			setKeyPermissions(tb, app, cfg, recordId, `{"demo1":["list"]}`)
+		},
+		ExpectedStatus:  403,
+		ExpectedContent: []string{permissionDeniedMessage(AccessView, "demo1")},
+	}
+	denied.Test(t)
+
+	assertAPIKeyFileTokenBypass(t, cfg, true)
+}
+
+type expandFixtureIDs struct {
+	postId string
+}
+
+func seedExpandFixture(tb testing.TB, app *tests.TestApp) expandFixtureIDs {
+	tb.Helper()
+
+	posts, authors, comments := seedExpandCollections(tb, app)
+	teams, err := app.FindCollectionByNameOrId("teams")
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	team := core.NewRecord(teams)
+	team.Set("title", "core")
+	if err := app.Save(team); err != nil {
+		tb.Fatal(err)
+	}
+
+	author := core.NewRecord(authors)
+	author.Set("title", "ada")
+	author.Set("team", team.Id)
+	if err := app.Save(author); err != nil {
+		tb.Fatal(err)
+	}
+
+	post := core.NewRecord(posts)
+	post.Set("title", "hello")
+	post.Set("author", author.Id)
+	if err := app.Save(post); err != nil {
+		tb.Fatal(err)
+	}
+
+	comment := core.NewRecord(comments)
+	comment.Set("title", "note")
+	comment.Set("post", post.Id)
+	if err := app.Save(comment); err != nil {
+		tb.Fatal(err)
+	}
+
+	return expandFixtureIDs{postId: post.Id}
+}
+
+func openDemo1View(tb testing.TB, app *tests.TestApp) {
+	tb.Helper()
+
+	collection, err := app.FindCollectionByNameOrId("demo1")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	open := ""
+	collection.ViewRule = &open
+	if err := app.Save(collection); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func withPluginRouter(tb testing.TB, app *tests.TestApp, cfg Config) http.Handler {
+	tb.Helper()
+
+	router, err := apis.NewRouter(app)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	serveEvent := new(core.ServeEvent)
+	serveEvent.App = app
+	serveEvent.Router = router
+	if err := app.OnServe().Trigger(serveEvent, func(e *core.ServeEvent) error {
+		e.Router.BindFunc(apiKeyAuthMiddleware(app, cfg))
+		return e.Next()
+	}); err != nil {
+		tb.Fatal(err)
+	}
+	mux, err := router.BuildMux()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return mux
+}
+
+func mintFileToken(tb testing.TB, mux http.Handler, headers map[string]string) (int, string) {
+	tb.Helper()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/files/token", nil)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		return rec.Code, rec.Body.String()
+	}
+
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		tb.Fatal(err)
+	}
+	return rec.Code, body.Token
+}
+
+func downloadFile(mux http.Handler, rawURL string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, rawURL, nil)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func assertJWTFileTokenDownloadsProtectedFile(t *testing.T, cfg Config) {
+	t.Helper()
+
+	app, err := tests.NewTestApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Cleanup()
+
+	bootstrapHooks(app, t, cfg)
+	openDemo1View(t, app)
+	mux := withPluginRouter(t, app, cfg)
+
+	status, token := mintFileToken(t, mux, map[string]string{"Authorization": testUserToken})
+	if status != http.StatusOK {
+		t.Fatalf("JWT file token: status %d: %s", status, token)
+	}
+	rec := downloadFile(mux, "/api/files/demo1/al1h9ijdeojtsjy/300_Jsjq7RdBgA.png?token="+url.QueryEscape(token), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("JWT file token download: status %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "PNG") {
+		t.Fatalf("expected protected file bytes, got %q", rec.Body.String())
+	}
+}
+
+func assertAPIKeyFileTokenBypass(t *testing.T, cfg Config, allowed bool) {
+	t.Helper()
+
+	app, err := tests.NewTestApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Cleanup()
+
+	bootstrapHooks(app, t, cfg)
+	openDemo1View(t, app)
+	rawKey, recordId := createTestKeyRecord(app, t, cfg, testUserId, false, "")
+	setKeyPermissions(t, app, cfg, recordId, `{"demo1":["view"]}`)
+	mux := withPluginRouter(t, app, cfg)
+
+	status, tokenOrBody := mintFileToken(t, mux, map[string]string{cfg.HeaderName: rawKey})
+	if !allowed {
+		if status != http.StatusForbidden {
+			t.Fatalf("expected API key file token to be rejected, got %d: %s", status, tokenOrBody)
+		}
+		return
+	}
+	if status != http.StatusOK {
+		t.Fatalf("expected API key file token, got %d: %s", status, tokenOrBody)
+	}
+
+	rec := downloadFile(mux, "/api/files/demo1/al1h9ijdeojtsjy/300_Jsjq7RdBgA.png?token="+url.QueryEscape(tokenOrBody), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("API key file token download: status %d: %s", rec.Code, rec.Body.String())
 	}
 }
